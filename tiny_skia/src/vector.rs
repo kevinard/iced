@@ -1,5 +1,5 @@
 use crate::core::svg::{Data, Handle};
-use crate::core::{Color, Rectangle, Size};
+use crate::core::{Color, Radians, Rectangle, Size};
 
 use resvg::usvg;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -30,6 +30,7 @@ impl Pipeline {
             .unwrap_or(Size::new(0, 0))
     }
 
+    /// Draw in physical `bounds`, turned around their center.
     pub fn draw(
         &mut self,
         handle: &Handle,
@@ -37,26 +38,41 @@ impl Pipeline {
         bounds: Rectangle,
         opacity: f32,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        transform: Transform,
+        rotation: Radians,
         clip_mask: Option<&tiny_skia::Mask>,
     ) {
         if let Some(image) = self.cache.borrow_mut().draw(
             handle,
             color,
-            Size::new(
-                (bounds.width * transform.sx) as u32,
-                (bounds.height * transform.sy) as u32,
-            ),
+            Size::new(bounds.width as u32, bounds.height as u32),
         ) {
+            let (x, y) = (bounds.x as i32, bounds.y as i32);
+
+            // Turned around its own center, a square picture stays on the
+            // pixel grid at right angles.
+            let (transform, quality) = if rotation.0 == 0.0 {
+                (Transform::identity(), tiny_skia::FilterQuality::Nearest)
+            } else {
+                (
+                    Transform::from_rotate_at(
+                        rotation.0.to_degrees(),
+                        x as f32 + image.width() as f32 / 2.0,
+                        y as f32 + image.height() as f32 / 2.0,
+                    ),
+                    tiny_skia::FilterQuality::Bilinear,
+                )
+            };
+
             pixels.draw_pixmap(
-                (bounds.x * transform.sx) as i32,
-                (bounds.y * transform.sy) as i32,
+                x,
+                y,
                 image,
                 &tiny_skia::PixmapPaint {
                     opacity,
+                    quality,
                     ..tiny_skia::PixmapPaint::default()
                 },
-                Transform::default(),
+                transform,
                 clip_mask,
             );
         }
@@ -231,5 +247,41 @@ impl std::fmt::Debug for Cache {
             .field("rasters", &self.rasters)
             .field("raster_hits", &self.raster_hits)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_picture_keeps_its_size_and_turns() {
+        // Red above blue.
+        let handle = Handle::from_memory(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+            <path fill="#ff0000" d="M0 0h16v8H0z"/>
+            <path fill="#0000ff" d="M0 8h16v8H0z"/></svg>"##
+                .as_slice(),
+        );
+        let mut pixmap = tiny_skia::Pixmap::new(24, 24).unwrap();
+
+        Pipeline::new().draw(
+            &handle,
+            None,
+            Rectangle::new((4.0, 4.0).into(), Size::new(16.0, 16.0)),
+            1.0,
+            &mut pixmap.as_mut(),
+            Radians(std::f32::consts::FRAC_PI_2),
+            None,
+        );
+
+        // Presentation order is BGRA. Clockwise, the top becomes the right side.
+        let pixel = |x, y| {
+            let p = pixmap.pixel(x, y).unwrap();
+            [p.blue(), p.green(), p.red(), p.alpha()]
+        };
+        assert_eq!(pixel(18, 12), [255, 0, 0, 255], "right");
+        assert_eq!(pixel(5, 12), [0, 0, 255, 255], "left");
+        assert_eq!(pixel(2, 12), [0, 0, 0, 0], "outside");
     }
 }
