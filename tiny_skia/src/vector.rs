@@ -1,5 +1,6 @@
 use crate::core::svg::{Data, Handle};
 use crate::core::{Color, Radians, Rectangle, Size};
+use crate::graphics::text::svg_fonts;
 
 use resvg::usvg;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -9,7 +10,6 @@ use std::cell::RefCell;
 use std::collections::hash_map;
 use std::fs;
 use std::panic;
-use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -89,7 +89,6 @@ struct Cache {
     tree_hits: FxHashSet<u64>,
     rasters: FxHashMap<RasterKey, tiny_skia::Pixmap>,
     raster_hits: FxHashSet<RasterKey>,
-    fontdb: Option<Arc<usvg::fontdb::Database>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,37 +98,25 @@ struct RasterKey {
     size: Size<u32>,
 }
 
+fn parse(contents: &[u8]) -> Option<usvg::Tree> {
+    let options = usvg::Options {
+        fontdb: svg_fonts(contents),
+        ..usvg::Options::default()
+    };
+
+    usvg::Tree::from_data(contents, &options).ok()
+}
+
 impl Cache {
     fn load(&mut self, handle: &Handle) -> Option<&usvg::Tree> {
         let id = handle.id();
 
-        // TODO: Reuse `cosmic-text` font database
-        if self.fontdb.is_none() {
-            let mut fontdb = usvg::fontdb::Database::new();
-            fontdb.load_system_fonts();
-
-            self.fontdb = Some(Arc::new(fontdb));
-        }
-
-        let options = usvg::Options {
-            fontdb: self
-                .fontdb
-                .as_ref()
-                .expect("fontdb must be initialized")
-                .clone(),
-            ..usvg::Options::default()
-        };
-
         if let hash_map::Entry::Vacant(entry) = self.trees.entry(id) {
             let svg = match handle.data() {
                 Data::Path(path) => {
-                    fs::read_to_string(path).ok().and_then(|contents| {
-                        usvg::Tree::from_str(&contents, &options).ok()
-                    })
+                    fs::read(path).ok().and_then(|contents| parse(&contents))
                 }
-                Data::Bytes(bytes) => {
-                    usvg::Tree::from_data(bytes, &options).ok()
-                }
+                Data::Bytes(bytes) => parse(bytes),
             };
 
             let _ = entry.insert(svg);
@@ -283,5 +270,26 @@ mod tests {
         assert_eq!(pixel(18, 12), [255, 0, 0, 255], "right");
         assert_eq!(pixel(5, 12), [0, 0, 255, 255], "left");
         assert_eq!(pixel(2, 12), [0, 0, 0, 0], "outside");
+    }
+    #[test]
+    fn text_is_drawn_with_the_system_fonts() {
+        let svg = |text: &str| {
+            Handle::from_memory(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <text y="24" font-size="24">{text}</text></svg>"#
+                )
+                .into_bytes(),
+            )
+        };
+        let mut cache = Cache::default();
+        let mut ink = |text| {
+            let picture =
+                cache.draw(&svg(text), None, Size::new(32, 32)).unwrap();
+            picture.pixels().iter().filter(|p| p.alpha() > 0).count()
+        };
+
+        assert!(ink("W") > 20);
+        assert_eq!(ink(""), 0);
     }
 }
