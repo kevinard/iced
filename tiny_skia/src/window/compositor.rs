@@ -88,16 +88,25 @@ impl crate::graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) {
+        // The renderer writes premultiplied pixels. Without support for them the
+        // surface is opaque, as on platforms with no transparent windows.
+        let alpha_mode = [
+            softbuffer::AlphaMode::Premultiplied,
+            softbuffer::AlphaMode::Ignored,
+        ]
+        .into_iter()
+        .find(|mode| surface.window.supports_alpha_mode(*mode))
+        .unwrap_or_default();
+
         surface
             .window
-            .resize(
+            .configure(
                 NonZeroU32::new(width).expect("Non-zero width"),
                 NonZeroU32::new(height).expect("Non-zero height"),
+                alpha_mode,
             )
-            .expect("Resize surface");
+            .expect("Configure surface");
 
-        surface.clip_mask =
-            tiny_skia::Mask::new(width, height).expect("Create clip mask");
         surface.layer_stack.clear();
     }
 
@@ -153,56 +162,69 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
-    let physical_size = viewport.physical_size();
-
     let mut buffer = surface
         .window
-        .buffer_mut()
+        .next_buffer()
         .map_err(|_| compositor::SurfaceError::Lost)?;
 
-    let last_layers = {
-        let age = buffer.age();
+    if surface.background_color != background_color {
+        surface.layer_stack.clear();
+        surface.background_color = background_color;
+    }
 
-        surface.max_age = surface.max_age.max(age);
-        surface.layer_stack.truncate(surface.max_age as usize);
+    let age = buffer.age();
+    surface.max_age = surface.max_age.max(age).max(1);
+    surface.layer_stack.truncate(surface.max_age as usize);
 
-        if age > 0 {
-            surface.layer_stack.get(age as usize - 1)
-        } else {
-            None
+    let layers = renderer.layers();
+    let bounds = Rectangle::with_size(viewport.logical_size());
+    let changed_since = |age: u8| {
+        let previous = (age as usize)
+            .checked_sub(1)
+            .and_then(|index| surface.layer_stack.get(index));
+
+        match previous {
+            Some(previous) => damage::group(
+                damage::diff(
+                    previous,
+                    layers,
+                    |layer| vec![layer.bounds],
+                    Layer::damage,
+                ),
+                bounds,
+            ),
+            None => vec![bounds],
         }
     };
 
-    let damage = last_layers
-        .and_then(|last_layers| {
-            (surface.background_color == background_color).then(|| {
-                damage::diff(
-                    last_layers,
-                    renderer.layers(),
-                    |layer| vec![layer.bounds],
-                    Layer::damage,
-                )
-            })
-        })
-        .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
-
-    if damage.is_empty() {
-        if let Some(last_layers) = last_layers {
-            surface.layer_stack.push_front(last_layers.clone());
-        }
+    // The buffer misses what changed since it was last used, which can be
+    // several frames ago. The display already shows the latest frame.
+    let damage = changed_since(age);
+    let display_damage = if age == 1 {
+        damage.clone()
     } else {
-        surface.layer_stack.push_front(renderer.layers().to_vec());
-        surface.background_color = background_color;
+        changed_since(1)
+    };
 
-        let damage = damage::group(
-            damage,
-            Rectangle::with_size(viewport.logical_size()),
-        );
+    surface.layer_stack.push_front(layers.to_vec());
+
+    if !damage.is_empty() {
+        // Rows may be padded: draw on a pixel map as wide as a whole row. The
+        // clip mask must have the same size.
+        let row_width = buffer.byte_stride().get() / 4;
+        let height = buffer.height().get();
+
+        if (surface.clip_mask.width(), surface.clip_mask.height())
+            != (row_width, height)
+        {
+            surface.clip_mask = tiny_skia::Mask::new(row_width, height)
+                .expect("Create clip mask");
+        }
 
         let mut pixels = tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut buffer),
-            physical_size.width,
-            physical_size.height,
+            buffer.data_u8(),
+            row_width,
+            height,
         )
         .expect("Create pixel map");
 
@@ -215,8 +237,44 @@ pub fn present(
         );
     }
 
+    let display_damage =
+        physical_damage(&display_damage, viewport.scale_factor());
+
     on_pre_present();
-    buffer.present().map_err(|_| compositor::SurfaceError::Lost)
+    buffer
+        .present_with_damage(&display_damage)
+        .map_err(|_| compositor::SurfaceError::Lost)
+}
+
+/// The physical pixels `damage` touches, and at least one: compositors take a
+/// new buffer without damage for a completely new picture.
+fn physical_damage(
+    damage: &[Rectangle],
+    scale_factor: f32,
+) -> Vec<softbuffer::Rect> {
+    let rect = |bounds: Rectangle| {
+        let (x, y) = (bounds.x.max(0.0) as u32, bounds.y.max(0.0) as u32);
+        let length = |end: f32, start| {
+            NonZeroU32::new((end.ceil() as u32).saturating_sub(start))
+                .unwrap_or(NonZeroU32::MIN)
+        };
+
+        softbuffer::Rect {
+            x,
+            y,
+            width: length(bounds.x + bounds.width, x),
+            height: length(bounds.y + bounds.height, y),
+        }
+    };
+
+    if damage.is_empty() {
+        vec![rect(Rectangle::default())]
+    } else {
+        damage
+            .iter()
+            .map(|bounds| rect(*bounds * scale_factor))
+            .collect()
+    }
 }
 
 pub fn screenshot(
