@@ -6,6 +6,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::hash_map;
 
+mod scaled;
+
 #[derive(Debug)]
 pub struct Pipeline {
     cache: RefCell<Cache>,
@@ -47,6 +49,7 @@ impl Pipeline {
         pixels: &mut tiny_skia::PixmapMut<'_>,
         transform: tiny_skia::Transform,
         clip_mask: Option<&tiny_skia::Mask>,
+        clip_bounds: Rectangle,
     ) {
         let mut cache = self.cache.borrow_mut();
 
@@ -59,14 +62,37 @@ impl Pipeline {
 
         let transform = transform.pre_scale(width_scale, height_scale);
 
+        // Same placement as `draw_pixmap` below, which takes whole source pixels.
+        let origin = (
+            (bounds.x / width_scale) as i32,
+            (bounds.y / height_scale) as i32,
+        );
+
+        // An image that only moves and scales, such as a panel that slides in,
+        // is the bulk of an animation's work.
+        if filter_method == raster::FilterMethod::Linear
+            && !transform.has_skew()
+            && transform.sx > 0.0
+            && transform.sy > 0.0
+        {
+            scaled::draw(
+                image,
+                transform.pre_translate(origin.0 as f32, origin.1 as f32),
+                opacity,
+                pixels,
+                clip_bounds,
+            );
+            return;
+        }
+
         let quality = match filter_method {
             raster::FilterMethod::Linear => tiny_skia::FilterQuality::Bilinear,
             raster::FilterMethod::Nearest => tiny_skia::FilterQuality::Nearest,
         };
 
         pixels.draw_pixmap(
-            (bounds.x / width_scale) as i32,
-            (bounds.y / height_scale) as i32,
+            origin.0,
+            origin.1,
             image,
             &tiny_skia::PixmapPaint {
                 quality,
