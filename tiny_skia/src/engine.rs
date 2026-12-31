@@ -1,7 +1,8 @@
 use crate::Primitive;
 use crate::core::renderer::Quad;
 use crate::core::{
-    Background, Color, Gradient, Rectangle, Size, Transformation, Vector,
+    Background, Color, Gradient, Rectangle, Shadow, Size, Transformation,
+    Vector,
 };
 use crate::graphics::{Image, Text};
 use crate::text;
@@ -38,12 +39,17 @@ impl Engine {
     ) {
         let physical_bounds = quad.bounds * transformation;
 
-        if !clip_bounds.intersects(&physical_bounds) {
+        let shadow = quad.shadow;
+
+        // Only what this layer shows of the shadow: the rest was not cleared.
+        let visible_shadow = shadow_bounds(quad).and_then(|bounds| {
+            (bounds * transformation).intersection(&clip_bounds)
+        });
+
+        if visible_shadow.is_none() && !clip_bounds.intersects(&physical_bounds)
+        {
             return;
         }
-
-        let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-            .then_some(clip_mask as &_);
 
         let transform = into_transform(transformation);
 
@@ -62,144 +68,103 @@ impl Engine {
                 .min(quad.bounds.height / 2.0);
         }
 
-        let path = rounded_rectangle(quad.bounds, fill_border_radius);
+        // A translucent border shows what is behind the quad, not its background.
+        let path = if border_width > 0.0 && quad.border.color.a < 1.0 {
+            let inside = quad.bounds.shrink(border_width);
 
-        let shadow = quad.shadow;
+            (inside.width > 0.0 && inside.height > 0.0).then(|| {
+                rounded_rectangle(
+                    inside,
+                    fill_border_radius
+                        .map(|radius| (radius - border_width).max(0.0)),
+                )
+            })
+        } else {
+            Some(rounded_rectangle(quad.bounds, fill_border_radius))
+        };
 
-        if shadow.color.a > 0.0 {
-            let shadow_bounds = Rectangle {
-                x: quad.bounds.x + shadow.offset.x - shadow.blur_radius,
-                y: quad.bounds.y + shadow.offset.y - shadow.blur_radius,
-                width: quad.bounds.width + shadow.blur_radius * 2.0,
-                height: quad.bounds.height + shadow.blur_radius * 2.0,
-            } * transformation;
+        if let Some(visible) = visible_shadow {
+            let scale = transformation.scale_factor();
 
-            let radii = fill_border_radius
-                .into_iter()
-                .map(|radius| radius * transformation.scale_factor())
-                .collect::<Vec<_>>();
-            let (x, y, width, height) = (
-                shadow_bounds.x as u32,
-                shadow_bounds.y as u32,
-                shadow_bounds.width as u32,
-                shadow_bounds.height as u32,
+            draw_shadow(
+                physical_bounds,
+                fill_border_radius.map(|radius| radius * scale),
+                Shadow {
+                    offset: shadow.offset * scale,
+                    blur_radius: shadow.blur_radius * scale,
+                    ..shadow
+                },
+                visible,
+                pixels,
+                clip_mask,
             );
-            let half_width = physical_bounds.width / 2.0;
-            let half_height = physical_bounds.height / 2.0;
-
-            let colors = (y..y + height)
-                .flat_map(|y| (x..x + width).map(move |x| (x as f32, y as f32)))
-                .filter_map(|(x, y)| {
-                    tiny_skia::Size::from_wh(half_width, half_height).map(
-                        |size| {
-                            let shadow_distance = rounded_box_sdf(
-                                Vector::new(
-                                    x - physical_bounds.position().x
-                                        - (shadow.offset.x
-                                            * transformation.scale_factor())
-                                        - half_width,
-                                    y - physical_bounds.position().y
-                                        - (shadow.offset.y
-                                            * transformation.scale_factor())
-                                        - half_height,
-                                ),
-                                size,
-                                &radii,
-                            )
-                            .max(0.0);
-                            let shadow_alpha = 1.0
-                                - smoothstep(
-                                    -shadow.blur_radius
-                                        * transformation.scale_factor(),
-                                    shadow.blur_radius
-                                        * transformation.scale_factor(),
-                                    shadow_distance,
-                                );
-
-                            let mut color = into_color(shadow.color);
-                            color.apply_opacity(shadow_alpha);
-
-                            color.to_color_u8().premultiply()
-                        },
-                    )
-                })
-                .collect();
-
-            if let Some(pixmap) = tiny_skia::IntSize::from_wh(width, height)
-                .and_then(|size| {
-                    tiny_skia::Pixmap::from_vec(
-                        bytemuck::cast_vec(colors),
-                        size,
-                    )
-                })
-            {
-                pixels.draw_pixmap(
-                    x as i32,
-                    y as i32,
-                    pixmap.as_ref(),
-                    &tiny_skia::PixmapPaint::default(),
-                    tiny_skia::Transform::default(),
-                    None,
-                );
-            }
         }
 
-        pixels.fill_path(
-            &path,
-            &tiny_skia::Paint {
-                shader: match background {
-                    Background::Color(color) => {
-                        tiny_skia::Shader::SolidColor(into_color(*color))
-                    }
-                    Background::Gradient(Gradient::Linear(linear)) => {
-                        let (start, end) =
-                            linear.angle.to_distance(&quad.bounds);
+        if !clip_bounds.intersects(&physical_bounds) {
+            return;
+        }
 
-                        let stops: Vec<tiny_skia::GradientStop> = linear
-                            .stops
-                            .into_iter()
-                            .flatten()
-                            .map(|stop| {
-                                tiny_skia::GradientStop::new(
-                                    stop.offset,
-                                    tiny_skia::Color::from_rgba(
-                                        stop.color.b,
-                                        stop.color.g,
-                                        stop.color.r,
-                                        stop.color.a,
+        let clip_mask = (!physical_bounds.is_within(&clip_bounds))
+            .then_some(clip_mask as &_);
+
+        if let Some(path) = &path {
+            pixels.fill_path(
+                path,
+                &tiny_skia::Paint {
+                    shader: match background {
+                        Background::Color(color) => {
+                            tiny_skia::Shader::SolidColor(into_color(*color))
+                        }
+                        Background::Gradient(Gradient::Linear(linear)) => {
+                            let (start, end) =
+                                linear.angle.to_distance(&quad.bounds);
+
+                            let stops: Vec<tiny_skia::GradientStop> = linear
+                                .stops
+                                .into_iter()
+                                .flatten()
+                                .map(|stop| {
+                                    tiny_skia::GradientStop::new(
+                                        stop.offset,
+                                        tiny_skia::Color::from_rgba(
+                                            stop.color.b,
+                                            stop.color.g,
+                                            stop.color.r,
+                                            stop.color.a,
+                                        )
+                                        .expect("Create color"),
                                     )
-                                    .expect("Create color"),
-                                )
-                            })
-                            .collect();
+                                })
+                                .collect();
 
-                        tiny_skia::LinearGradient::new(
-                            tiny_skia::Point {
-                                x: start.x,
-                                y: start.y,
-                            },
-                            tiny_skia::Point { x: end.x, y: end.y },
-                            if stops.is_empty() {
-                                vec![tiny_skia::GradientStop::new(
-                                    0.0,
-                                    tiny_skia::Color::BLACK,
-                                )]
-                            } else {
-                                stops
-                            },
-                            tiny_skia::SpreadMode::Pad,
-                            tiny_skia::Transform::identity(),
-                        )
-                        .expect("Create linear gradient")
-                    }
+                            tiny_skia::LinearGradient::new(
+                                tiny_skia::Point {
+                                    x: start.x,
+                                    y: start.y,
+                                },
+                                tiny_skia::Point { x: end.x, y: end.y },
+                                if stops.is_empty() {
+                                    vec![tiny_skia::GradientStop::new(
+                                        0.0,
+                                        tiny_skia::Color::BLACK,
+                                    )]
+                                } else {
+                                    stops
+                                },
+                                tiny_skia::SpreadMode::Pad,
+                                tiny_skia::Transform::identity(),
+                            )
+                            .expect("Create linear gradient")
+                        }
+                    },
+                    anti_alias: true,
+                    ..tiny_skia::Paint::default()
                 },
-                anti_alias: true,
-                ..tiny_skia::Paint::default()
-            },
-            tiny_skia::FillRule::EvenOdd,
-            transform,
-            clip_mask,
-        );
+                tiny_skia::FillRule::EvenOdd,
+                transform,
+                clip_mask,
+            );
+        }
 
         if border_width > 0.0 {
             // Border path is offset by half the border width
@@ -827,10 +792,153 @@ fn rounded_box_sdf(
         (false, false) => radii[0],
     };
 
-    let x = (to_center.x.abs() - size.width() + radius).max(0.0);
-    let y = (to_center.y.abs() - size.height() + radius).max(0.0);
+    let x = to_center.x.abs() - size.width() + radius;
+    let y = to_center.y.abs() - size.height() + radius;
 
-    (x.powf(2.0) + y.powf(2.0)).sqrt() - radius
+    x.max(y).min(0.0) + x.max(0.0).hypot(y.max(0.0)) - radius
+}
+
+/// Draws the shadow of a rounded box around it, in physical pixels.
+///
+/// Only the corners need a distance for each pixel. Between them, a shadow is
+/// the same along each side, and there is none inside the box.
+fn draw_shadow(
+    bounds: Rectangle,
+    radii: [f32; 4],
+    shadow: Shadow,
+    visible: Rectangle,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    clip_mask: &tiny_skia::Mask,
+) {
+    let color_at = |x, y| shadow_color(bounds, &radii, shadow, x, y);
+    let radius = radii.into_iter().fold(0.0, f32::max);
+
+    // The visible pixels of one axis, and those of them that lie between the
+    // corners of both the box and its shadow, with a pixel to spare.
+    let split = |visible: (f32, f32),
+                 length: u32,
+                 bounds: (f32, f32),
+                 offset| {
+        let all = visible.0 as u32
+            ..((visible.0 + visible.1).ceil() as u32).min(length);
+        let first = bounds.0 + f32::max(offset, 0.0) + radius + 1.0;
+        let last = bounds.0 + bounds.1 + f32::min(offset, 0.0) - radius - 2.0;
+        let start = (first.ceil().max(0.0) as u32).clamp(all.start, all.end);
+        let end = (last.floor().max(0.0) as u32).clamp(start, all.end);
+        (all, start..end)
+    };
+    let (columns, straight_columns) = split(
+        (visible.x, visible.width),
+        pixels.width(),
+        (bounds.x, bounds.width),
+        shadow.offset.x,
+    );
+    let (rows, straight_rows) = split(
+        (visible.y, visible.height),
+        pixels.height(),
+        (bounds.y, bounds.height),
+        shadow.offset.y,
+    );
+
+    let width = pixels.width() as usize;
+    let output = pixels.pixels_mut();
+    let mut colors = Vec::with_capacity(columns.len());
+
+    for y in rows {
+        if !straight_rows.contains(&y) || y == straight_rows.start {
+            colors.clear();
+            colors.extend(
+                (columns.start..straight_columns.start).map(|x| color_at(x, y)),
+            );
+            if !straight_columns.is_empty() {
+                let color = color_at(straight_columns.start, y);
+                colors.extend(straight_columns.clone().map(|_| color));
+            }
+            colors.extend(
+                (straight_columns.end..columns.end).map(|x| color_at(x, y)),
+            );
+        }
+
+        let start = y as usize * width + columns.start as usize;
+        let line = start..start + colors.len();
+        for ((pixel, color), coverage) in output[line.clone()]
+            .iter_mut()
+            .zip(&colors)
+            .zip(&clip_mask.data()[line])
+        {
+            if color.alpha() > 0 && *coverage > 0 {
+                *pixel = blend(*color, *coverage, *pixel);
+            }
+        }
+    }
+}
+
+/// The shadow of a rounded box at one pixel: none inside the box.
+fn shadow_color(
+    bounds: Rectangle,
+    radii: &[f32],
+    shadow: Shadow,
+    x: u32,
+    y: u32,
+) -> tiny_skia::PremultipliedColorU8 {
+    let Some(size) =
+        tiny_skia::Size::from_wh(bounds.width / 2.0, bounds.height / 2.0)
+    else {
+        return tiny_skia::PremultipliedColorU8::TRANSPARENT;
+    };
+    let center = bounds.center();
+    let (x, y) = (x as f32 - center.x, y as f32 - center.y);
+
+    let outside =
+        0.5 + rounded_box_sdf(Vector::new(x + 0.5, y + 0.5), size, radii);
+    if outside <= 0.0 {
+        return tiny_skia::PremultipliedColorU8::TRANSPARENT;
+    }
+
+    let distance = rounded_box_sdf(
+        Vector::new(x - shadow.offset.x, y - shadow.offset.y),
+        size,
+        radii,
+    )
+    .max(0.0);
+    let alpha =
+        1.0 - smoothstep(-shadow.blur_radius, shadow.blur_radius, distance);
+
+    let mut color = into_color(shadow.color);
+    color.apply_opacity(alpha * outside.min(1.0));
+    color.to_color_u8().premultiply()
+}
+
+/// A `color` over `below`, where `coverage` out of 255 applies.
+fn blend(
+    color: tiny_skia::PremultipliedColorU8,
+    coverage: u8,
+    below: tiny_skia::PremultipliedColorU8,
+) -> tiny_skia::PremultipliedColorU8 {
+    let multiply =
+        |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+    let rest = 255 - multiply(color.alpha(), coverage);
+    let channel = |color, below| {
+        multiply(color, coverage).saturating_add(multiply(below, rest))
+    };
+    let alpha = channel(color.alpha(), below.alpha());
+
+    // Rounding must not leave a channel above the opacity.
+    tiny_skia::PremultipliedColorU8::from_rgba(
+        channel(color.red(), below.red()).min(alpha),
+        channel(color.green(), below.green()).min(alpha),
+        channel(color.blue(), below.blue()).min(alpha),
+        alpha,
+    )
+    .unwrap_or(below)
+}
+
+/// Where a quad's shadow falls, which can be outside the quad.
+pub fn shadow_bounds(quad: &Quad) -> Option<Rectangle> {
+    let shadow = quad.shadow;
+
+    (shadow.color.a > 0.0)
+        .then(|| (quad.bounds + shadow.offset).expand(shadow.blur_radius))
 }
 
 pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {
@@ -857,4 +965,55 @@ pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {
         false,
         tiny_skia::Transform::default(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shadow_is_the_same_as_when_every_pixel_is_computed() {
+        let (width, height) = (90, 80);
+        let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+        mask.data_mut().fill(255);
+
+        for (bounds, radii, offset, blur_radius) in [
+            ((20.0, 20.0, 50.0, 40.0), [8.0; 4], (0.0, 6.0), 12.0),
+            (
+                (20.3, 18.6, 44.9, 37.2),
+                [0.0, 4.0, 15.0, 9.0],
+                (-5.0, 3.5),
+                9.0,
+            ),
+            ((30.0, 30.5, 12.0, 9.0), [4.0; 4], (7.0, -8.0), 20.0),
+            ((15.5, 15.5, 60.0, 50.0), [0.0; 4], (0.0, 0.0), 0.0),
+        ] {
+            let bounds = Rectangle {
+                x: bounds.0,
+                y: bounds.1,
+                width: bounds.2,
+                height: bounds.3,
+            };
+            let shadow = Shadow {
+                color: Color::from_rgba8(30, 60, 90, 0.8),
+                offset: Vector::new(offset.0, offset.1),
+                blur_radius,
+            };
+            let mut pixmap = tiny_skia::Pixmap::new(width, height).unwrap();
+            draw_shadow(
+                bounds,
+                radii,
+                shadow,
+                Rectangle::with_size(Size::new(width as f32, height as f32)),
+                &mut pixmap.as_mut(),
+                &mask,
+            );
+
+            for (i, pixel) in pixmap.pixels().iter().enumerate() {
+                let (x, y) = (i as u32 % width, i as u32 / width);
+                let expected = shadow_color(bounds, &radii, shadow, x, y);
+                assert_eq!(*pixel, expected, "{bounds:?} at {x}, {y}");
+            }
+        }
+    }
 }
