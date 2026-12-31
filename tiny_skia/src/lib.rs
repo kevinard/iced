@@ -461,3 +461,64 @@ impl renderer::Headless for Renderer {
         window::compositor::screenshot(self, &viewport, background_color)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::renderer::{Quad, Renderer as _};
+    use crate::core::{Shadow, Vector, border};
+
+    #[test]
+    fn redrawing_a_part_changes_nothing() {
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let all = Rectangle::with_size(Size::new(64.0, 64.0));
+
+        renderer.reset(all);
+        renderer.fill_quad(
+            Quad {
+                bounds: Rectangle::new(
+                    (16.0, 16.0).into(),
+                    Size::new(32.0, 32.0),
+                ),
+                border: border::rounded(6)
+                    .width(1)
+                    .color(Color::WHITE.scale_alpha(0.4)),
+                shadow: Shadow {
+                    color: Color::BLACK.scale_alpha(0.5),
+                    offset: Vector::new(0.0, 3.0),
+                    blur_radius: 10.0,
+                },
+                ..Quad::default()
+            },
+            Color::from_rgba8(40, 80, 120, 0.6),
+        );
+
+        let viewport = Viewport::with_physical_size(Size::new(64, 64), 1.0);
+        let mut pixmap = tiny_skia::Pixmap::new(64, 64).unwrap();
+        let mut mask = tiny_skia::Mask::new(64, 64).unwrap();
+        let mut draw = |damage| {
+            renderer.draw(
+                &mut pixmap.as_mut(),
+                &mut mask,
+                &viewport,
+                &[damage],
+                Color::TRANSPARENT,
+            );
+            pixmap.clone()
+        };
+
+        let whole = draw(all);
+        assert!(whole.pixel(32, 54).unwrap().alpha() > 0, "a shadow below");
+
+        // As on a GPU, the shadow stops at the quad and the border replaces
+        // its background.
+        let alpha = |x, y| whole.pixel(x, y).unwrap().alpha();
+        assert_eq!((alpha(32, 32), alpha(32, 47)), (153, 102));
+
+        // Inside the quad, across its edge, and where only its shadow falls.
+        for (x, y) in [(24.0, 24.0), (10.0, 30.0), (30.0, 50.0)] {
+            let part = Rectangle::new((x, y).into(), Size::new(9.0, 8.0));
+            assert!(draw(part) == whole, "redrawing {part:?}");
+        }
+    }
+}

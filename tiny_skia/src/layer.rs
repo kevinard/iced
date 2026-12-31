@@ -218,10 +218,11 @@ impl Layer {
             &previous.quads,
             &current.quads,
             |(quad, _)| {
-                quad.bounds
-                    .expand(1.0)
-                    .intersection(&current.bounds)
-                    .into_iter()
+                std::iter::once(quad.bounds)
+                    .chain(crate::engine::shadow_bounds(quad))
+                    .filter_map(|bounds| {
+                        bounds.expand(1.0).intersection(&current.bounds)
+                    })
                     .collect()
             },
             |(quad_a, background_a), (quad_b, background_b)| {
