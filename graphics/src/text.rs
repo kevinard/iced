@@ -140,6 +140,25 @@ pub struct FontSystem {
     version: Version,
 }
 
+/// The fonts an SVG may need: none, unless it could contain text.
+///
+/// Icons have no text, and reading or copying the system's fonts takes far
+/// longer than drawing one.
+#[cfg(feature = "svg")]
+pub fn svg_fonts(contents: &[u8]) -> Arc<cosmic_text::fontdb::Database> {
+    // An embedded image can be another SVG, and a compressed one hides its text.
+    let has = |tag: &[u8]| contents.windows(tag.len()).any(|part| part == tag);
+    let may_have_text =
+        contents.starts_with(&[0x1f, 0x8b]) || has(b"text") || has(b"image");
+
+    if !may_have_text {
+        return Arc::default();
+    }
+
+    let mut font_system = font_system().write().expect("Write font system");
+    Arc::new(font_system.raw().db().clone())
+}
+
 impl FontSystem {
     /// Returns the raw [`cosmic_text::FontSystem`].
     pub fn raw(&mut self) -> &mut cosmic_text::FontSystem {
