@@ -568,22 +568,13 @@ impl Engine {
                 let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
                     .then_some(_clip_mask as &_);
 
-                let center = physical_bounds.center();
-                let radians = f32::from(svg.rotation);
-
-                let transform = into_transform(_transformation).post_rotate_at(
-                    radians.to_degrees(),
-                    center.x,
-                    center.y,
-                );
-
                 self.vector_pipeline.draw(
                     &svg.handle,
                     svg.color,
-                    *bounds,
+                    physical_bounds,
                     svg.opacity,
                     _pixels,
-                    transform,
+                    svg.rotation,
                     clip_mask,
                 );
             }
